@@ -1,0 +1,25 @@
+{
+  "name": "pizzahub-server",
+  "version": "1.0.0",
+  "description": "PizzaHub - Pizza Ordering and Delivery Platform API",
+  "main": "src/index.js",
+  "scripts": {
+    "dev": "node --watch src/index.js",
+    "start": "node src/index.js"
+  },
+  "keywords": [
+    "pizzahub",
+    "express",
+    "mongodb"
+  ],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^17.2.3",
+    "express": "^5.1.0",
+    "jose": "^6.1.3",
+    "mongodb": "^7.0.0"
+  }
+}
