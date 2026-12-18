@@ -30,6 +30,7 @@ The API is built with Node.js, Express 5, the official MongoDB driver, and Bette
   - [Admin Menu Management](#admin-menu-management)
   - [Admin User Management](#admin-user-management)
   - [Admin Transactions](#admin-transactions)
+  - [Admin Analytics](#admin-analytics)
 - [Testing](#testing)
 - [Deployment on Render](#deployment-on-render)
 - [Security Notes](#security-notes)
@@ -62,6 +63,7 @@ The application has four roles stored on user documents:
 - Admin menu approval/rejection workflow.
 - Admin user listing, search, role filtering, detail view, blocking, and unblocking.
 - Admin transaction listing with pagination, status filtering, and safe field projections.
+- Admin dashboard analytics with aggregate user, menu, order, and subscription revenue metrics.
 - Account block status and admin role re-verified against MongoDB on protected requests.
 - Ownership checks embedded in database queries so cross-account access returns `404`.
 
@@ -96,6 +98,7 @@ pizzahub-server/
 │   │   ├── db.js                 # MongoDB client connection and health-ping helpers
 │   │   └── indexes.js            # Centralized index definitions and initialization
 │   ├── controllers/
+│   │   ├── adminAnalytics.controller.js
 │   │   ├── adminMenu.controller.js
 │   │   ├── adminTransaction.controller.js
 │   │   ├── adminUser.controller.js
@@ -126,6 +129,7 @@ pizzahub-server/
 │       ├── imgbb.js              # ImgBB image upload helper
 │       └── userLookup.js         # Database user-ID lookup helper
 ├── tests/
+│   ├── admin-analytics.test.js
 │   ├── admin-transactions.test.js
 │   ├── admin-user-blocking.test.js
 │   ├── auth-identity.test.js
@@ -437,7 +441,7 @@ When a client exceeds a policy, the API returns `429 Too Many Requests` with the
 | Vendor image uploads and menu creation | `POST /api/vendor/menu`, `PUT /api/vendor/menu/:id` | `30` requests | 15 minutes | `RATE_LIMIT_VENDOR_UPLOAD` |
 | Stripe Checkout session creation | `POST /api/vendor/subscription/checkout` | `10` requests | 1 hour | `RATE_LIMIT_STRIPE_CHECKOUT` |
 | Admin write operations | `POST`/`PUT`/`PATCH`/`DELETE` under `/api/admin` | `100` requests | 15 minutes | `RATE_LIMIT_ADMIN_WRITE` |
-| Other sensitive business endpoints | Authenticated order reads/cancellation, vendor menu reads/deletes/status changes, vendor subscription status, vendor orders, admin reads, and `GET /api/auth/me` | `120` requests | 15 minutes | `RATE_LIMIT_BUSINESS_API` |
+| Other sensitive business endpoints | Authenticated order reads/cancellation, vendor menu reads/deletes/status changes, vendor subscription status, vendor orders, admin reads (including analytics), and `GET /api/auth/me` | `120` requests | 15 minutes | `RATE_LIMIT_BUSINESS_API` |
 
 Each policy is configurable with two environment variables using its prefix:
 
@@ -1203,6 +1207,64 @@ All admin transaction routes pass through the same admin authentication and data
 
 - **Errors:** `400` invalid pagination or status filter; `401`/`403` auth/admin failure; `500`.
 
+### Admin Analytics
+
+All admin analytics routes use the same `authenticate`, `authorize("admin")`, database-backed `requireAdmin`, and rate-limiting middleware as the other `/api/admin` routes.
+
+#### `GET /api/admin/analytics`
+
+- **Authentication:** Bearer JWT required
+- **Role:** `admin`
+- **Query/Body:** None
+- **Behavior:** Runs aggregate MongoDB pipelines with a bounded `maxTimeMS` (`10000` ms) and returns counts and grouped metrics only. No user names/emails, vendor details, Stripe identifiers, invoice IDs, or raw transaction documents are returned.
+  - Users: total users, customers (`role: "customer"`), and vendors (`role: "vendor"`).
+  - Menu items and orders: total counts and counts grouped by normalized status. Missing, non-string, or unsafe status values are grouped under `unknown`.
+  - Paid subscription transactions: count of transactions with `type: "vendor_subscription"` and `status: "paid"`.
+  - Monthly paid subscription revenue: the current UTC calendar month plus the previous five UTC months (bounded `[periodStart, periodEnd)` range). Revenue uses `paidAt` when it is a valid date, otherwise a valid `createdAt`, and excludes records with invalid dates, missing/invalid currencies, or non-positive/non-finite/non-numeric `amountPaid`. Amounts remain in the currency's smallest unit (as stored by the transaction service) and are grouped by month and lowercase currency code so currencies such as `bdt` and `usd` are never combined.
+- **Response:** `200`
+
+```json
+{
+  "success": true,
+  "data": {
+    "totalUsers": 10,
+    "customerCount": 6,
+    "vendorCount": 3,
+    "totalMenuItems": 20,
+    "menuItemsByStatus": {
+      "approved": 16,
+      "pending": 3,
+      "rejected": 1
+    },
+    "totalOrders": 15,
+    "ordersByStatus": {
+      "accepted": 5,
+      "cancelled": 2,
+      "pending": 4,
+      "rejected": 4
+    },
+    "paidSubscriptionTransactionCount": 4,
+    "monthlyRevenue": [
+      {
+        "month": "2026-07",
+        "currency": "bdt",
+        "amount": 50000,
+        "transactionCount": 1
+      },
+      {
+        "month": "2026-07",
+        "currency": "usd",
+        "amount": 999,
+        "transactionCount": 1
+      }
+    ]
+  }
+}
+```
+
+- Empty collections return zero totals, empty status objects, and an empty `monthlyRevenue` array. `monthlyRevenue` entries are sorted by month ascending and currency ascending.
+- **Errors:** `401` missing/invalid token; `403` non-admin, blocked account, or database role check failure; `500` generic analytics query failure (internal database details are not exposed).
+
 ## Testing
 
 The test script uses Node.js's built-in test runner and runs every `tests/*.test.js` file:
@@ -1215,6 +1277,7 @@ The suite uses in-memory collection fakes and `require.cache` stubs. Tests do no
 
 Current test files:
 
+- `tests/admin-analytics.test.js` — admin analytics access control, empty data, status grouping, currency-separated monthly revenue, invalid date/amount handling, and generic database errors.
 - `tests/admin-transactions.test.js` — admin transaction access, pagination, filtering, and safe projection.
 - `tests/admin-user-blocking.test.js` — blocking/unblocking rules, last-admin protection, block metadata, authentication block checks, and admin re-verification.
 - `tests/auth-identity.test.js` — JWT identity verification, database-backed account checks, and token/account mismatch handling.
@@ -1283,7 +1346,7 @@ There is no configured lint script.
 - **Idempotent payment recording:** Subscription payments are recorded once per Stripe invoice ID using a pre-insert lookup and the startup-initialized unique sparse index `stripeInvoiceId_1` on `transactions.stripeInvoiceId`. Duplicate key errors are treated as already recorded.
 - **Canonical subscription reconciliation:** `invoice.paid` retrieves the current Stripe subscription instead of trusting the invoice snapshot, and only grants Premium when `getVendorEntitlements()` sees an eligible status and future expiry. Temporary Stripe retrieval failures return retryable `500` responses without extending Premium.
 - **Out-of-order webhook protection:** Subscription-state writes persist `stripeSubscriptionEventCreatedAt` and only apply when the incoming `event.created` is not older than the stored watermark. Older invoice events still record their payment transaction without mutating newer subscription state.
-- **Safe projections:** Admin user and transaction endpoints use explicit projections and mapping, and vendor subscription responses omit Stripe IDs. Card data is never stored.
+- **Safe projections:** Admin user and transaction endpoints use explicit projections and mapping; admin analytics returns only aggregated counts and revenue grouped by month/currency; vendor subscription responses omit Stripe IDs. Card data is never stored.
 - **Upload restrictions:** Menu image uploads accept only JPG, PNG, and WebP, one file, maximum 5 MB, stored in memory before ImgBB upload.
 - **Admin safety:** Admins cannot block themselves and the last active administrator cannot be blocked.
 - **Regex escaping:** Admin user search and public menu `search`/`location` filters escape regex metacharacters before building case-insensitive matches, so user input is matched as literal text. Public menu text filters are trimmed and limited to 100 characters, with invalid or oversized values returning `400`.

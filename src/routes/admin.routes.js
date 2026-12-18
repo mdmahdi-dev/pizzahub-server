@@ -28,6 +28,11 @@ const {
 const {
   getTransactions,
 } = require("../controllers/adminTransaction.controller");
+
+const {
+  getAnalytics,
+} = require("../controllers/adminAnalytics.controller");
+
 const {
   limitByMethod,
   rateLimiters,
@@ -73,5 +78,8 @@ router.patch("/users/:id/unblock", unblockUser);
 
 // GET /api/admin/transactions - List transactions with pagination and status filter
 router.get("/transactions", getTransactions);
+
+// GET /api/admin/analytics - Aggregate dashboard analytics
+router.get("/analytics", getAnalytics);
 
 module.exports = router;
