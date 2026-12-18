@@ -61,10 +61,14 @@ const reviewMenuItem = async (req, res, status) => {
 
     const { menuItems } = getCollections();
 
+    const menuItemId = new ObjectId(id);
     const now = new Date();
 
+    // Only pending items may transition to approved or rejected. Keeping
+    // the status check in the update filter makes concurrent review
+    // requests atomic: at most one transition can succeed.
     const item = await menuItems.findOneAndUpdate(
-      { _id: new ObjectId(id) },
+      { _id: menuItemId, status: "pending" },
       {
         $set: {
           status,
@@ -77,9 +81,24 @@ const reviewMenuItem = async (req, res, status) => {
     );
 
     if (!item) {
-      return res.status(404).json({
+      const existingItem = await menuItems.findOne({ _id: menuItemId });
+
+      if (!existingItem) {
+        return res.status(404).json({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      const currentStatus =
+        typeof existingItem.status === "string" &&
+        existingItem.status.trim()
+          ? existingItem.status.trim()
+          : "unknown";
+
+      return res.status(409).json({
         success: false,
-        message: "Menu item not found.",
+        message: `Only pending menu items can be ${status}. Current status is ${currentStatus}.`,
       });
     }
 

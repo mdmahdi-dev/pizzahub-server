@@ -3,8 +3,17 @@ const express = require("express");
 const cors = require("cors");
 
 const { getAllowedClientOrigins } = require("./config/clientOrigins");
+const { pingDatabase } = require("./config/db");
+const {
+  configureTrustProxy,
+  limitByMethod,
+  limitMethods,
+  rateLimiters,
+} = require("./middleware/rateLimit.middleware");
 
 const app = express();
+
+configureTrustProxy(app);
 
 // Route imports
 const categoryRoutes = require("./routes/category.routes");
@@ -32,6 +41,40 @@ app.use(
 
 app.use(express.json());
 
+// Rate limiting policies for public and sensitive API traffic.
+// Stripe webhooks are mounted above and health checks are mounted below, so
+// neither is subject to these limiters.
+app.use(
+  "/api/categories",
+  limitMethods("GET", rateLimiters.publicMenu)
+);
+app.use("/api/menu", limitMethods("GET", rateLimiters.publicMenu));
+
+app.use(
+  "/api/auth",
+  limitMethods("GET", rateLimiters.businessApi)
+);
+
+app.use(
+  "/api/vendor/menu",
+  limitByMethod(
+    {
+      POST: rateLimiters.vendorUpload,
+      PUT: rateLimiters.vendorUpload,
+    },
+    rateLimiters.businessApi
+  )
+);
+app.use(
+  "/api/vendor/subscription/checkout",
+  limitMethods("POST", rateLimiters.stripeCheckout)
+);
+app.use(
+  "/api/vendor/subscription",
+  limitMethods("GET", rateLimiters.businessApi)
+);
+app.use("/api/vendor/orders", rateLimiters.businessApi);
+
 // API routes
 app.use("/api/auth", authRoutes);
 app.use("/api/categories", categoryRoutes);
@@ -49,11 +92,30 @@ app.get("/", (req, res) => {
 });
 
 // Health endpoint
-app.get("/api/health", (req, res) => {
-  res.status(200).json({
+app.get("/api/health", async (req, res) => {
+  const timestamp = new Date().toISOString();
+  let databaseAvailable = false;
+
+  try {
+    databaseAvailable = await pingDatabase();
+  } catch {
+    databaseAvailable = false;
+  }
+
+  if (!databaseAvailable) {
+    return res.status(503).json({
+      success: false,
+      message: "PizzaHub server is unhealthy.",
+      database: "unavailable",
+      timestamp,
+    });
+  }
+
+  return res.status(200).json({
     success: true,
     message: "PizzaHub server is healthy.",
-    timestamp: new Date().toISOString(),
+    database: "connected",
+    timestamp,
   });
 });
 

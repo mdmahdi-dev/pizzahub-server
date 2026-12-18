@@ -1,15 +1,22 @@
 
 const { getDB } = require("./db");
 
+const COLLECTION_NAMES = Object.freeze({
+  users: "users",
+  menuItems: "menuItems",
+  orders: "orders",
+  transactions: "transactions",
+});
+
 const getCollections = () => {
   const db = getDB();
 
   return {
-    users: db.collection("users"),
-    menuItems: db.collection("menuItems"),
-    orders: db.collection("orders"),
-    transactions: db.collection("transactions"),
+    users: db.collection(COLLECTION_NAMES.users),
+    menuItems: db.collection(COLLECTION_NAMES.menuItems),
+    orders: db.collection(COLLECTION_NAMES.orders),
+    transactions: db.collection(COLLECTION_NAMES.transactions),
   };
 };
 
-module.exports = { getCollections };
+module.exports = { COLLECTION_NAMES, getCollections };

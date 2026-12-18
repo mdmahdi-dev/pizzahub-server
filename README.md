@@ -13,7 +13,9 @@ The API is built with Node.js, Express 5, the official MongoDB driver, and Bette
 - [Installation and Local Development](#installation-and-local-development)
 - [Environment Variables](#environment-variables)
 - [MongoDB Connection and Collections](#mongodb-connection-and-collections)
+  - [Database Indexes and Initialization](#database-indexes-and-initialization)
 - [Authentication and Authorization Flow](#authentication-and-authorization-flow)
+- [Rate Limiting and Proxy Handling](#rate-limiting-and-proxy-handling)
 - [Vendor Plans and Menu Limits](#vendor-plans-and-menu-limits)
 - [Stripe Checkout and Webhook Flow](#stripe-checkout-and-webhook-flow)
 - [API Reference](#api-reference)
@@ -74,6 +76,7 @@ The application has four roles stored on user documents:
 | Billing | Stripe Node.js SDK `^23.3.0` |
 | File uploads | `multer` `^2.5.0` (in-memory storage) and ImgBB |
 | CORS | `cors` `^2.8.5` |
+| Rate limiting | `express-rate-limit` `^8.7.6` |
 | Environment loading | `dotenv` `^17.2.3` |
 | Testing | Node.js built-in test runner (`node --test`) |
 
@@ -89,8 +92,9 @@ pizzahub-server/
 │   ├── index.js                  # Environment loading, DB connection, server startup
 │   ├── config/
 │   │   ├── clientOrigins.js      # Shared browser-origin allowlist for CORS and Stripe redirects
-│   │   ├── collections.js        # MongoDB collection accessors
-│   │   └── db.js                 # MongoDB client connection helpers
+│   │   ├── collections.js        # MongoDB collection names and accessors
+│   │   ├── db.js                 # MongoDB client connection and health-ping helpers
+│   │   └── indexes.js            # Centralized index definitions and initialization
 │   ├── controllers/
 │   │   ├── adminMenu.controller.js
 │   │   ├── adminTransaction.controller.js
@@ -103,6 +107,7 @@ pizzahub-server/
 │   ├── middleware/
 │   │   ├── admin.middleware.js   # Database-backed admin verification
 │   │   ├── auth.middleware.js    # Bearer JWT verification and account checks
+│   │   ├── rateLimit.middleware.js # Central rate-limit policies and proxy handling
 │   │   ├── role.middleware.js    # Role authorization
 │   │   └── upload.middleware.js  # Multer image upload validation
 │   ├── routes/
@@ -118,10 +123,17 @@ pizzahub-server/
 │   │   ├── stripeWebhook.service.js # Stripe event handlers and transaction recording
 │   │   └── subscription.service.js  # Vendor subscription state and entitlement rules
 │   └── utils/
-│       └── imgbb.js              # ImgBB image upload helper
+│       ├── imgbb.js              # ImgBB image upload helper
+│       └── userLookup.js         # Database user-ID lookup helper
 ├── tests/
 │   ├── admin-transactions.test.js
 │   ├── admin-user-blocking.test.js
+│   ├── auth-identity.test.js
+│   ├── database-ping.test.js
+│   ├── health.test.js
+│   ├── indexes.test.js
+│   ├── public-menu.test.js
+│   ├── rate-limit.test.js
 │   ├── subscription.service.test.js
 │   ├── vendor-menu-entitlements.test.js
 │   └── vendor-subscription.test.js
@@ -182,7 +194,7 @@ pizzahub-server/
    curl http://localhost:5000/api/health
    ```
 
-The server connects to MongoDB before listening. If the database connection fails, the process logs an error and exits with code `1`. `MONGODB_URI` and `BETTER_AUTH_URL` are required at startup.
+The server connects to MongoDB and initializes database indexes before listening. If the database connection or index initialization fails, the process logs an error and exits with code `1`. `MONGODB_URI` and `BETTER_AUTH_URL` are required at startup.
 
 ### Promoting User Accounts
 
@@ -216,7 +228,10 @@ Values below are safe placeholder examples only. Never commit real credentials, 
 | `STRIPE_SUCCESS_URL` | No | Optional full Checkout success redirect URL. Must use an allowed client origin. Defaults to `CLIENT_URL/vendor/subscription?checkout=success` with Stripe's session ID placeholder appended. | `http://localhost:3000/vendor/subscription?checkout=success` |
 | `STRIPE_CANCEL_URL` | No | Optional full Checkout cancel redirect URL. Must use an allowed client origin. Defaults to `CLIENT_URL/vendor/subscription?checkout=cancelled`. | `http://localhost:3000/vendor/subscription?checkout=cancelled` |
 | `CLIENT_ALLOWED_ORIGINS` | No | Comma-separated extra browser origins merged with the built-in defaults for CORS and Stripe redirect validation. | `http://localhost:5173,https://your-frontend.example.com` |
+| `TRUST_PROXY` | No | Number of trusted reverse proxy hops for client IP detection, or `false`/`0` to disable proxy trust. Only positive integers or false/0 are accepted; `true` is never enabled. Defaults to `1` on Render/production and `false` locally. | `1` |
 | `USE_CUSTOM_DNS` | No | Set to `true` so the role-promotion scripts use DNS servers `1.1.1.1` and `8.8.8.8`. | `false` |
+
+Rate-limit thresholds and windows are also configurable through the `RATE_LIMIT_*` variables documented in [Rate Limiting and Proxy Handling](#rate-limiting-and-proxy-handling).
 
 ### Default Client Origins
 
@@ -233,7 +248,7 @@ Stripe configuration is read lazily so the server can boot without billing confi
 
 ## MongoDB Connection and Collections
 
-`src/config/db.js` creates a single `MongoClient` with MongoDB stable API v1 (`strict: true`, `deprecationErrors: true`), connects, pings the `admin` database, and selects the `DB_NAME` database (default `pizzahub`). `getDB()` throws if the database is not connected.
+`src/config/db.js` lazily creates a single `MongoClient` with MongoDB stable API v1 (`strict: true`, `deprecationErrors: true`), connects, pings the `admin` database, and selects the `DB_NAME` database (default `pizzahub`). `getDB()` throws if the database is not connected. `pingDatabase(timeoutMs)` pings the already-connected database with a bounded timeout (default `2000` ms) and returns `false` instead of throwing on failure or timeout; `GET /api/health` uses it.
 
 Collections are accessed through `src/config/collections.js`:
 
@@ -265,6 +280,7 @@ Field names below reflect what this backend reads and writes. Additional fields 
 | `stripeCustomerId`, `stripeSubscriptionId`, `stripePriceId` | Stripe linkage fields written by Checkout/webhooks. |
 | `cancelAtPeriodEnd` | Informational flag from Stripe; does not revoke Premium before expiry. |
 | `lastPaymentAt` | Last successful paid invoice date written by webhook processing. |
+| `stripeSubscriptionEventCreatedAt` | Internal ordering watermark stored as a `Date` derived from the newest applied Stripe event's `event.created`. Older subscription-state events are ignored. Missing on pre-existing vendor documents, which is treated as "no watermark yet". |
 
 #### `menuItems`
 
@@ -309,7 +325,52 @@ Field names below reflect what this backend reads and writes. Additional fields 
 | `periodStart`, `periodEnd`, `paidAt` | Invoice billing period and payment timestamps. |
 | `createdAt`, `updatedAt` | Timestamps. |
 
-The webhook service lazily attempts to create a unique, sparse index on `transactions.stripeInvoiceId` to prevent duplicate payment records for the same Stripe invoice. Admin transaction responses omit several Stripe identifiers through a safe projection.
+A centralized unique, sparse index on `transactions.stripeInvoiceId` prevents duplicate payment records for the same Stripe invoice and is initialized at startup (see [Database Indexes and Initialization](#database-indexes-and-initialization)). Admin transaction responses omit several Stripe identifiers through a safe projection.
+
+### Database Indexes and Initialization
+
+All indexes are defined in `src/config/indexes.js` using the collection names from `src/config/collections.js`.
+
+| Collection | Index name | Key | Purpose |
+| --- | --- | --- | --- |
+| `users` | `users_email_idx` | `{ email: 1 }` | Authenticated/controller user lookups by email and admin email matching. Deliberately non-unique to avoid failing on existing duplicate legacy values. |
+| `users` | `users_stripe_customer_id_idx` | `{ stripeCustomerId: 1 }` (sparse) | Stripe webhook vendor lookup by stored customer ID. |
+| `users` | `users_stripe_subscription_id_idx` | `{ stripeSubscriptionId: 1 }` (sparse) | Stripe webhook vendor lookup by stored subscription ID. |
+| `users` | `users_role_blocked_idx` | `{ role: 1, isBlocked: 1 }` | Active administrator counts. |
+| `users` | `users_role_created_at_idx` | `{ role: 1, createdAt: -1 }` | Admin user list filtered by role, sorted by newest first. |
+| `users` | `users_created_at_idx` | `{ createdAt: -1 }` | Unfiltered admin user list sorted by newest first. |
+| `menuItems` | `menuItems_vendor_active_status_created_at_idx` | `{ vendorId: 1, isActive: 1, status: 1, createdAt: -1 }` | Vendor-scoped menu queries, active-item entitlement counts, and status/date filtering. |
+| `menuItems` | `menuItems_vendor_created_at_idx` | `{ vendorId: 1, createdAt: -1 }` | Vendor menu listing sorted by newest first. |
+| `menuItems` | `menuItems_public_category_idx` | `{ status: 1, isActive: 1, category: 1 }` | Public menu category filtering and category aggregation over approved active items. |
+| `menuItems` | `menuItems_public_created_at_idx` | `{ status: 1, isActive: 1, createdAt: -1 }` | Public menu default newest-first ordering. |
+| `menuItems` | `menuItems_public_price_idx` | `{ status: 1, isActive: 1, price: 1 }` | Public menu price ascending/descending sorting. |
+| `menuItems` | `menuItems_status_created_at_idx` | `{ status: 1, createdAt: -1 }` | Admin menu list filtered by review status, sorted by newest first. |
+| `orders` | `orders_customer_status_created_at_idx` | `{ customerId: 1, status: 1, createdAt: -1 }` | Customer order queries filtered by status, sorted by newest first. |
+| `orders` | `orders_customer_created_at_idx` | `{ customerId: 1, createdAt: -1 }` | Customer order history sorted by newest first. |
+| `orders` | `orders_vendor_status_created_at_idx` | `{ vendorId: 1, status: 1, createdAt: -1 }` | Vendor order queries filtered by status, sorted by newest first. |
+| `orders` | `orders_vendor_created_at_idx` | `{ vendorId: 1, createdAt: -1 }` | Vendor order list with `status=all`, sorted by newest first. |
+| `transactions` | `transactions_status_created_at_idx` | `{ status: 1, createdAt: -1 }` | Admin transaction list filtered by status, sorted by newest first. |
+| `transactions` | `transactions_vendor_created_at_idx` | `{ vendorId: 1, createdAt: -1 }` | Vendor-scoped transaction history sorted by newest first. |
+| `transactions` | `transactions_created_at_idx` | `{ createdAt: -1 }` | Unfiltered admin transaction list sorted by newest first. |
+| `transactions` | `stripeInvoiceId_1` | `{ stripeInvoiceId: 1 }` (unique, sparse) | Idempotent Stripe invoice payment recording. Missing `stripeInvoiceId` values are not indexed; existing duplicate invoice IDs prevent unique index creation. |
+
+#### Initialization flow
+
+- `src/config/indexes.js` exports `INDEX_DEFINITIONS` and `initializeIndexes()`. Each collection receives one idempotent `createIndexes()` call with explicit index names.
+- `src/index.js` runs `await connectDB()`, then `await initializeIndexes()`, and only calls `app.listen()` after both succeed. Startup therefore never accepts requests before index initialization completes.
+- Re-running initialization is safe: MongoDB treats `createIndexes` calls with matching names and specifications as no-ops, so duplicate indexes are not created.
+- The unique sparse `transactions.stripeInvoiceId` index keeps the stable legacy index name (`stripeInvoiceId_1`) used by the previous implementation so existing deployments do not get an equivalent index under a second name.
+- Before creating the unique sparse invoice index, initialization aggregates existing documents where `stripeInvoiceId` exists (including null values) and checks for duplicates. If duplicates are found, a `DuplicateIndexValueError` is thrown and startup aborts; no documents are deleted or rewritten automatically.
+- Critical failures (duplicate verification errors or `createIndexes` errors) are thrown with collection context rather than swallowed. `startServer()` logs the failure and exits with code `1`.
+
+#### Migration and operational considerations
+
+- Index initialization never changes or deletes existing records. It only creates indexes.
+- On large collections, the first index build can take time and startup waits for it to finish. Deploy during a maintenance window or verify indexes ahead of time if startup time matters.
+- If startup reports duplicate `stripeInvoiceId` values, inspect and resolve those transaction records manually before restarting; do not delete records automatically.
+- The email index is non-unique. If unique email enforcement is required later, first confirm no duplicate `email` values exist, then create a unique index explicitly.
+- New or renamed index definitions should be added to `INDEX_DEFINITIONS` with stable names so repeated initialization remains idempotent.
+- The health endpoint now depends on a successful MongoDB ping, so Render health checks report `503` during database outages.
 
 ## Authentication and Authorization Flow
 
@@ -353,6 +414,52 @@ The webhook service lazily attempts to create a unique, sparse index on `transac
 | `401` | Missing/invalid/expired JWT, invalid claims, missing account, or missing authentication. |
 | `403` | Valid token but blocked account, wrong role, unauthorized resource/action, or Free plan limit reached. |
 | `404` | Resource not found or owned by another account (ownership is part of the query). |
+
+## Rate Limiting and Proxy Handling
+
+`express-rate-limit` is configured centrally in `src/middleware/rateLimit.middleware.js`. Every limiter uses standard IETF `RateLimit-*` headers (`RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, `RateLimit-Policy`) and the legacy `X-RateLimit-*` headers are disabled.
+
+When a client exceeds a policy, the API returns `429 Too Many Requests` with the standard JSON error shape:
+
+```json
+{
+  "success": false,
+  "message": "Too many requests. Please try again later."
+}
+```
+
+### Policies
+
+| Policy | Protected endpoints | Default limit | Default window | Environment prefix |
+| --- | --- | --- | --- | --- |
+| Public menu/category search | `GET /api/menu`, `GET /api/menu/:id`, `GET /api/categories` | `300` requests | 15 minutes | `RATE_LIMIT_PUBLIC_MENU` |
+| Customer order creation | `POST /api/orders` | `20` requests | 15 minutes | `RATE_LIMIT_ORDER_CREATE` |
+| Vendor image uploads and menu creation | `POST /api/vendor/menu`, `PUT /api/vendor/menu/:id` | `30` requests | 15 minutes | `RATE_LIMIT_VENDOR_UPLOAD` |
+| Stripe Checkout session creation | `POST /api/vendor/subscription/checkout` | `10` requests | 1 hour | `RATE_LIMIT_STRIPE_CHECKOUT` |
+| Admin write operations | `POST`/`PUT`/`PATCH`/`DELETE` under `/api/admin` | `100` requests | 15 minutes | `RATE_LIMIT_ADMIN_WRITE` |
+| Other sensitive business endpoints | Authenticated order reads/cancellation, vendor menu reads/deletes/status changes, vendor subscription status, vendor orders, admin reads, and `GET /api/auth/me` | `120` requests | 15 minutes | `RATE_LIMIT_BUSINESS_API` |
+
+Each policy is configurable with two environment variables using its prefix:
+
+- `RATE_LIMIT_<PREFIX>_MAX` — maximum requests per window (positive integer).
+- `RATE_LIMIT_<PREFIX>_WINDOW_MS` — window length in milliseconds (positive integer).
+
+For example, `RATE_LIMIT_ORDER_CREATE_MAX=20` and `RATE_LIMIT_ORDER_CREATE_WINDOW_MS=900000`. Missing, zero, negative, or non-numeric values fall back to the defaults above.
+
+### Client identity and Render proxy configuration
+
+- Authenticated limiters that run after JWT verification key counters by the verified database user ID (`user:<id>`), so users behind the same IP have separate quotas. Limiters mounted before authentication, and public endpoints, key by client IP using IPv6-safe subnet keys from `express-rate-limit`.
+- `Trust proxy` is configured explicitly in `src/app.js`. It defaults to `1` when running on Render (`RENDER=true`/`1`) or with `NODE_ENV=production`, which trusts only the single Render proxy hop and uses its `X-Forwarded-For` client address.
+- Set `TRUST_PROXY=<positive integer>` to match a different known number of proxy hops, or `TRUST_PROXY=false`/`0` to disable proxy trust. Arbitrary proxy lists and `TRUST_PROXY=true` are not accepted; malformed values fall back to the safe environment default, so requests cannot spoof arbitrary `X-Forwarded-For` chains.
+
+### Exclusions
+
+- `POST /api/webhooks/stripe` is mounted before the API rate-limit middleware and is **not** rate limited, so legitimate Stripe retries are never blocked by API quotas. Signature verification still applies.
+- `GET /api/health` and `GET /` are mounted outside the rate-limit middleware and are never rate limited.
+
+### Multi-instance limitation
+
+No shared rate-limit store (such as Redis) is configured in this project, so each limiter uses `express-rate-limit`'s built-in in-process `MemoryStore`. Counters are accurate for a single Node.js process and reset on restart. On a multi-instance deployment, each instance enforces its own counters independently, so effective limits can be multiplied by the number of instances unless a shared store is added later. For Render deployments, either run a single API instance or add a shared store implementation to `createRateLimiter()` in `src/middleware/rateLimit.middleware.js` before scaling horizontally.
 
 ## Vendor Plans and Menu Limits
 
@@ -398,21 +505,29 @@ A successful Checkout redirect does **not** grant Premium. `checkout.session.com
 - `stripe.webhooks.constructEvent(payload, signature, STRIPE_WEBHOOK_SECRET)` verifies the signature.
 - Invalid/missing signatures or a non-Buffer body return `400`.
 - Missing/invalid Stripe configuration during verification returns `500`.
-- Handler database failures return `500` so Stripe retries delivery.
-- Unknown event types and unknown vendors are acknowledged with `200` and `handled: false`.
+- Handler database failures and temporary Stripe subscription retrieval failures return `500` so Stripe retries delivery.
+- Unknown event types, unknown vendors, non-subscription invoices, and older stale subscription-state events are acknowledged with `200` and `handled: false` (stale invoice payments still record their transaction; see below).
 - Vendors are resolved by stored `stripeCustomerId`, then stored `stripeSubscriptionId`, then server-written metadata `vendorId` (validated as an ObjectId and vendor role). Email is never used to resolve webhook vendors.
 
 ### Handled Stripe Events
 
 | Event | Behavior |
 | --- | --- |
-| `checkout.session.completed` | Only for `mode: "subscription"`. Finds vendor, stores customer/subscription IDs, sets `subscriptionPlan: "premium"`. Does not by itself grant entitlements without eligible status and future expiry. |
-| `customer.subscription.created` | Updates plan, status, expiry from subscription period end, customer/subscription/price IDs, and `cancelAtPeriodEnd`. |
-| `customer.subscription.updated` | Same update logic as created; `cancel_at_period_end` keeps Premium until expiry while status remains eligible. |
-| `customer.subscription.deleted` | Marks subscription terminated: plan `free`, status `canceled`, clears `stripeSubscriptionId`, sets expiry to subscription period end, event creation time, or current time. |
-| `invoice.paid` | Ignores non-subscription invoices. Updates plan, IDs, expiry, and `lastPaymentAt` (when paid with positive amount). Records one transaction per Stripe invoice ID when `amount_paid > 0`; `$0` invoices do not record a payment. Duplicate deliveries are idempotent. |
-| `invoice.payment_failed` | Ignores non-subscription invoices. Sets status `past_due`, which is not an eligible Premium status, so entitlements fall back to Free until a successful payment/subscription update. |
+| `checkout.session.completed` | Only for `mode: "subscription"`. Finds vendor, stores customer/subscription IDs, sets `subscriptionPlan: "premium"`, and records the event ordering watermark. Does not by itself grant entitlements without eligible status and future expiry. |
+| `customer.subscription.created` | Updates plan, status, expiry from subscription period end, customer/subscription/price IDs, and `cancelAtPeriodEnd`. Ignored if its `event.created` is older than the stored watermark. |
+| `customer.subscription.updated` | Same update logic as created; `cancel_at_period_end` keeps Premium until expiry while status remains eligible. Ignored if stale. |
+| `customer.subscription.deleted` | Marks subscription terminated: plan `free`, status `canceled`, clears `stripeSubscriptionId`, sets expiry to subscription period end, event creation time, or current time. Ignored if stale. |
+| `invoice.paid` | Ignores non-subscription invoices and missing/invalid subscription details. Retrieves the current Stripe subscription and reconciles plan, status, expiry, cancellation flag, and price from Stripe's canonical state; Premium is only stored when the centralized entitlement rules confirm an eligible (`active`/`trialing`) status and a future expiry. Updates `lastPaymentAt` for positive paid amounts. Records one transaction per Stripe invoice ID when `amount_paid > 0`; `$0` invoices do not record a payment. Duplicate deliveries remain idempotent. If the event is older than the stored ordering watermark, subscription state is left untouched but a legitimate invoice transaction is still recorded. |
+| `invoice.payment_failed` | Ignores non-subscription invoices. Sets status `past_due` when the event is not stale, which is not an eligible Premium status, so entitlements fall back to Free until a successful payment/subscription update. |
 | Other events | Acknowledged with `200` and ignored (`handled: false`). |
+
+### Subscription Reconciliation and Event Ordering
+
+- **Invoice reconciliation:** `invoice.paid` extracts the subscription ID from both supported Stripe invoice shapes (`invoice.parent.subscription_details.subscription` in the installed Stripe SDK and the legacy top-level `invoice.subscription`) and calls `stripe.subscriptions.retrieve()`. The stored plan/status/expiry come from that current subscription, not the invoice snapshot. `subscriptionPlan` is only `premium` when the subscription is `active` or `trialing` with a future period end; canceled, past-due, unpaid, incomplete, or otherwise ineligible states resolve to Free.
+- **Retryable Stripe failures:** If Stripe subscription retrieval fails temporarily, the handler throws before writing subscription state or recording the payment transaction, and the controller returns `500`. Stripe retries the same event; once retrieval succeeds, state is reconciled and the invoice transaction is inserted once per `stripeInvoiceId`.
+- **Event ordering:** Every subscription-state write persists `stripeSubscriptionEventCreatedAt` from the Stripe event's `event.created`. The MongoDB `findOneAndUpdate` filter only matches when the document has no watermark, the watermark is `null`, or the watermark is less than or equal to the incoming event timestamp. Older events therefore cannot overwrite newer subscription state, while duplicate deliveries with the same timestamp remain idempotent.
+- **Payment recording independence:** An older invoice event that is rejected for subscription-state mutation (because a newer `customer.subscription.*` event already set the watermark) still records its legitimate payment transaction. Subscription-state reconciliation is skipped so canceled/unpaid states are not resurrected, but the invoice payment record is preserved.
+- **Equal timestamps:** Stripe's `event.created` has one-second resolution. Different events with the exact same `event.created` value are applied in arrival order because equal timestamps satisfy the `<=` watermark filter.
 
 ## API Reference
 
@@ -425,7 +540,7 @@ A successful Checkout redirect does **not** grant Premium. `checkout.session.com
 - List responses commonly include `results` (returned item count) and `data`.
 - Paginated admin responses include `pagination: { page, limit, total, totalPages }`.
 - MongoDB IDs are validated as 24-character hexadecimal strings and invalid IDs return `400`.
-- `401` = authentication failure; `403` = forbidden/role/blocked/plan limit; `404` = not found or not owned; `409` = state conflict; `503` = missing Stripe configuration.
+- `401` = authentication failure; `403` = forbidden/role/blocked/plan limit; `404` = not found or not owned; `409` = state conflict; `429` = rate limit exceeded; `503` = missing Stripe configuration.
 
 ### System and Health
 
@@ -448,12 +563,25 @@ A successful Checkout redirect does **not** grant Premium. `checkout.session.com
 - **Authentication:** Public
 - **Role:** None
 - **Query/Body:** None
-- **Response:** `200` with an ISO timestamp.
+- **Behavior:** Pings the existing connected MongoDB database with a bounded timeout (default `2000` ms). Returns `200` only when the ping succeeds; returns `503` when MongoDB is disconnected, unavailable, or times out. The response never includes connection strings, credentials, internal error messages, or stack traces.
+- **Response:** `200` when the database ping succeeds.
 
 ```json
 {
   "success": true,
   "message": "PizzaHub server is healthy.",
+  "database": "connected",
+  "timestamp": "2026-01-01T00:00:00.000Z"
+}
+```
+
+- **Failure response:** `503` when the database ping fails or times out.
+
+```json
+{
+  "success": false,
+  "message": "PizzaHub server is unhealthy.",
+  "database": "unavailable",
   "timestamp": "2026-01-01T00:00:00.000Z"
 }
 ```
@@ -509,9 +637,9 @@ A successful Checkout redirect does **not** grant Premium. `checkout.session.com
 
 | Parameter | Description |
 | --- | --- |
-| `search` | Case-insensitive regex match against `name`. |
+| `search` | Optional single string, trimmed, maximum 100 characters. Case-insensitive literal match against `name`; regex metacharacters are escaped and matched as text. Empty or whitespace-only values are ignored. |
 | `category` | Exact `category` match. |
-| `location` | Case-insensitive regex match against `location`. |
+| `location` | Optional single string, trimmed, maximum 100 characters. Case-insensitive literal match against `location`; regex metacharacters are escaped and matched as text. Empty or whitespace-only values are ignored. |
 | `sort` | `price-asc` sorts by price ascending; `price-desc` sorts by price descending; default sorts by `createdAt` descending. |
 
 - **Behavior:** Always filters to `status: "approved"` and `isActive: true`.
@@ -541,7 +669,7 @@ A successful Checkout redirect does **not** grant Premium. `checkout.session.com
 }
 ```
 
-- **Errors:** `500` if the query fails.
+- **Errors:** `400` if `search` or `location` is not a single string or exceeds 100 characters; `500` if the query fails.
 
 #### `GET /api/menu/:id`
 
@@ -913,9 +1041,9 @@ All admin routes require a valid Bearer JWT with role `admin`, then pass through
 - **Role:** `admin`
 - **Path parameters:** `id` valid ObjectId.
 - **Body:** None required.
-- **Behavior:** Updates the item to `status: "approved"`, sets `updatedAt`, `reviewedBy: req.user.email`, and `reviewedAt`.
+- **Behavior:** Atomically updates only an item matching `{ _id, status: "pending" }` to `status: "approved"`, setting `updatedAt`, `reviewedBy: req.user.email`, and `reviewedAt`. Concurrent approve/reject requests cannot both succeed.
 - **Response:** `200` with `{ success: true, message: "Menu item approved successfully.", data: <item> }`.
-- **Errors:** `400` invalid ID; `404` not found; `401`/`403` auth/admin failure; `500`.
+- **Errors:** `400` invalid ID; `404` not found; `409` item exists but is not pending; `401`/`403` auth/admin failure; `500`.
 
 #### `PATCH /api/admin/menu/:id/reject`
 
@@ -923,9 +1051,9 @@ All admin routes require a valid Bearer JWT with role `admin`, then pass through
 - **Role:** `admin`
 - **Path parameters:** `id` valid ObjectId.
 - **Body:** None required.
-- **Behavior:** Updates the item to `status: "rejected"` with the same review metadata.
+- **Behavior:** Atomically updates only an item matching `{ _id, status: "pending" }` to `status: "rejected"` with the same review metadata.
 - **Response:** `200` with `{ success: true, message: "Menu item rejected successfully.", data: <item> }`.
-- **Errors:** `400` invalid ID; `404` not found; `401`/`403` auth/admin failure; `500`.
+- **Errors:** `400` invalid ID; `404` not found; `409` item exists but is not pending; `401`/`403` auth/admin failure; `500`.
 
 ### Admin User Management
 
@@ -1089,9 +1217,15 @@ Current test files:
 
 - `tests/admin-transactions.test.js` — admin transaction access, pagination, filtering, and safe projection.
 - `tests/admin-user-blocking.test.js` — blocking/unblocking rules, last-admin protection, block metadata, authentication block checks, and admin re-verification.
+- `tests/auth-identity.test.js` — JWT identity verification, database-backed account checks, and token/account mismatch handling.
+- `tests/database-ping.test.js` — database health ping success, failure, disconnected state, and timeout handling.
+- `tests/health.test.js` — `/api/health` `200`/`503` database-aware responses and absence of leaked connection details or internal errors.
+- `tests/indexes.test.js` — expected index definitions, repeated idempotent initialization, unique sparse invoice duplicate preflight, and surfaced initialization failures.
+- `tests/public-menu.test.js` — public menu filtering, sorting, validation, and regex escaping.
+- `tests/rate-limit.test.js` — rate-limit headers and `429` responses, independent policies, authenticated user keying, proxy trust configuration, and webhook/health exclusions.
 - `tests/subscription.service.test.js` — Free/Premium entitlement rules, normalisation, expiry handling, and subscription field contract.
 - `tests/vendor-menu-entitlements.test.js` — menu creation and reactivation limits for Free, Premium, expired, and invalid subscription states.
-- `tests/vendor-subscription.test.js` — vendor subscription endpoints, Stripe Checkout validation, webhook signature rejection, event handling, transaction idempotency, and retryable failures.
+- `tests/vendor-subscription.test.js` — vendor subscription endpoints, Stripe Checkout validation, webhook signature rejection, event handling, Stripe subscription reconciliation from `invoice.paid`, event-ordering guards, transaction idempotency, and retryable Stripe/database failures.
 
 Optional JavaScript syntax check for all source and test files:
 
@@ -1134,7 +1268,8 @@ There is no configured lint script.
 
    Subscribe it to the handled events: `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid`, and `invoice.payment_failed`. Store Stripe's signing secret in `STRIPE_WEBHOOK_SECRET`.
 7. Configure `STRIPE_SUCCESS_URL` and `STRIPE_CANCEL_URL` so their origins are in the allowed client-origin list, or rely on the defaults built from `CLIENT_URL`.
-8. Verify deployment with `GET /api/health` and test an authenticated request against `GET /api/auth/me`.
+8. Verify deployment with `GET /api/health` (which now returns `200` only when MongoDB responds to a ping and `503` during database outages) and test an authenticated request against `GET /api/auth/me`.
+9. Startup waits for centralized index initialization. If deployment logs show duplicate `stripeInvoiceId` values or index creation errors, resolve them before expecting `/api/health` and the API to become available; the server exits instead of accepting requests with incomplete critical indexes.
 
 ## Security Notes
 
@@ -1145,23 +1280,29 @@ There is no configured lint script.
 - **Redirect allowlist:** Stripe Checkout success/cancel URLs must use an origin allowed by the shared CORS allowlist and cannot contain embedded URL credentials. `CLIENT_URL` is validated the same way.
 - **Raw webhook verification:** The Stripe webhook route is mounted with `express.raw()` before `express.json()`, and signatures are verified against the raw bytes. Invalid signatures return `400`.
 - **Webhook vendor resolution:** Vendors are resolved from stored Stripe identifiers or server-written metadata, never from email. Premium access is derived only from webhook-written subscription state and checked by `getVendorEntitlements()`.
-- **Idempotent payment recording:** Subscription payments are recorded once per Stripe invoice ID using a pre-insert lookup and a lazy unique sparse index on `transactions.stripeInvoiceId`. Duplicate key errors are treated as already recorded.
+- **Idempotent payment recording:** Subscription payments are recorded once per Stripe invoice ID using a pre-insert lookup and the startup-initialized unique sparse index `stripeInvoiceId_1` on `transactions.stripeInvoiceId`. Duplicate key errors are treated as already recorded.
+- **Canonical subscription reconciliation:** `invoice.paid` retrieves the current Stripe subscription instead of trusting the invoice snapshot, and only grants Premium when `getVendorEntitlements()` sees an eligible status and future expiry. Temporary Stripe retrieval failures return retryable `500` responses without extending Premium.
+- **Out-of-order webhook protection:** Subscription-state writes persist `stripeSubscriptionEventCreatedAt` and only apply when the incoming `event.created` is not older than the stored watermark. Older invoice events still record their payment transaction without mutating newer subscription state.
 - **Safe projections:** Admin user and transaction endpoints use explicit projections and mapping, and vendor subscription responses omit Stripe IDs. Card data is never stored.
 - **Upload restrictions:** Menu image uploads accept only JPG, PNG, and WebP, one file, maximum 5 MB, stored in memory before ImgBB upload.
 - **Admin safety:** Admins cannot block themselves and the last active administrator cannot be blocked.
-- **Regex escaping:** Admin user search escapes regex metacharacters before building a case-insensitive match.
+- **Regex escaping:** Admin user search and public menu `search`/`location` filters escape regex metacharacters before building case-insensitive matches, so user input is matched as literal text. Public menu text filters are trimmed and limited to 100 characters, with invalid or oversized values returning `400`.
+- **Rate limiting:** Sensitive and public API routes use centralized `express-rate-limit` policies with standard `RateLimit-*` headers and a consistent `429` JSON response. Health checks and signature-verified Stripe webhooks are excluded. Proxy trust is limited to an explicit number of hops (default `1` on Render) and never set to permissive `true`, preventing arbitrary `X-Forwarded-For` spoofing.
 - **CORS:** Browser origins are restricted to the shared allowlist with credentials enabled.
 - **Validation:** MongoDB ObjectIds are validated before conversion; pagination is bounded; strings and prices have length/value checks; order transitions use atomic filters on expected status and ownership.
 
 ### Operational Notes and Limitations
 
-- This repository has no rate-limiting or request-throttling middleware.
+- Rate limiting uses per-process `MemoryStore` instances; see [Rate Limiting and Proxy Handling](#rate-limiting-and-proxy-handling) for multi-instance behavior.
 - The Free active-item limit uses a count followed by a write, not a database transaction, so concurrent create/reactivate requests could race.
 - Concurrent Checkout requests by the same vendor could create more than one session; duplicate live subscriptions are rejected after the first recorded state, but no idempotency lock is implemented in the repository.
-- The unique `transactions.stripeInvoiceId` index is ensured lazily and logs but does not fail startup if index creation is not possible. Existing databases may need the index created ahead of time for strict concurrent idempotency.
+- Database indexes are initialized centrally at startup before the server accepts requests. Index creation errors and existing duplicate `stripeInvoiceId` values fail startup rather than being ignored; initialization never deletes or rewrites existing records.
 - There is no Billing Portal, cancel/resume endpoint, admin transaction update endpoint, or frontend upgrade flow in this repository.
 - The application sets DNS servers to `1.1.1.1` and `8.8.8.8` at startup; promotion scripts only do so when `USE_CUSTOM_DNS=true`.
 - Subscription fields on pre-existing vendor documents are not automatically backfilled; missing values resolve safely to Free.
+- `invoice.paid` requires a successful live Stripe `subscriptions.retrieve()` call; if Stripe is temporarily unavailable the endpoint returns `500` so Stripe retries later.
+- Event ordering uses Stripe's second-resolution `event.created` timestamp; events generated within the same second are applied in arrival order.
+- Subscription lifecycle events (`customer.subscription.*`) apply their signed event snapshot guarded by the ordering watermark rather than making an additional Stripe retrieval call. Only `invoice.paid` reconciles from canonical Stripe subscription state.
 
 ## Error Handling
 

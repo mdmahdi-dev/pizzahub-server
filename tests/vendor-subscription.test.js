@@ -49,8 +49,10 @@ const stripeState = {
   retrieveCalls: [],
   createCustomerCalls: [],
   createSessionCalls: [],
+  subscriptionRetrieveCalls: [],
   constructEventCalls: [],
   customerRetrieve: async (id) => ({ id, deleted: false }),
+  subscriptionRetrieve: async (id) => ({ id, status: "active" }),
   customerCreate: async () => ({ id: "cus_created_test" }),
   sessionCreate: async () => ({
     id: "cs_test_session",
@@ -75,6 +77,14 @@ class FakeStripe {
         stripeState.createCustomerCalls.push(args);
 
         return stripeState.customerCreate(...args);
+      },
+    };
+
+    this.subscriptions = {
+      retrieve: async (...args) => {
+        stripeState.subscriptionRetrieveCalls.push(args);
+
+        return stripeState.subscriptionRetrieve(...args);
       },
     };
 
@@ -128,8 +138,76 @@ const app = require("../src/app");
 
 const cloneDoc = (doc) => (doc ? { ...doc } : null);
 
+const toComparableValue = (value) => {
+  if (value instanceof Date) {
+    return value.getTime();
+  }
+
+  if (
+    typeof value === "string" &&
+    /^\d{4}-\d{2}-\d{2}T/.test(value)
+  ) {
+    const parsed = new Date(value);
+
+    if (!Number.isNaN(parsed.getTime())) {
+      return parsed.getTime();
+    }
+  }
+
+  return value;
+};
+
+const matchesOperator = (actual, operator, expected) => {
+  switch (operator) {
+    case "$exists":
+      return expected ? actual !== undefined : actual === undefined;
+    case "$lte":
+      return (
+        actual !== undefined &&
+        actual !== null &&
+        toComparableValue(actual) <= toComparableValue(expected)
+      );
+    case "$lt":
+      return (
+        actual !== undefined &&
+        actual !== null &&
+        toComparableValue(actual) < toComparableValue(expected)
+      );
+    case "$gte":
+      return (
+        actual !== undefined &&
+        actual !== null &&
+        toComparableValue(actual) >= toComparableValue(expected)
+      );
+    case "$gt":
+      return (
+        actual !== undefined &&
+        actual !== null &&
+        toComparableValue(actual) > toComparableValue(expected)
+      );
+    case "$ne":
+      return actual !== expected && String(actual) !== String(expected);
+    default:
+      return false;
+  }
+};
+
 const matches = (doc, filter = {}) =>
   Object.entries(filter).every(([key, expected]) => {
+    if (key === "$or") {
+      return (
+        Array.isArray(expected) &&
+        expected.some((subFilter) => matches(doc, subFilter))
+      );
+    }
+
+    if (key === "$and") {
+      return (
+        Array.isArray(expected) &&
+        expected.every((subFilter) => matches(doc, subFilter))
+      );
+    }
+
     const actual = doc[key];
 
     if (expected instanceof ObjectId) {
@@ -141,6 +219,14 @@ const matches = (doc, filter = {}) =>
       typeof expected === "object" &&
       !Array.isArray(expected)
     ) {
+      const operators = Object.keys(expected);
+
+      if (operators.some((operator) => operator.startsWith("$"))) {
+        return operators.every((operator) =>
+          matchesOperator(actual, operator, expected[operator])
+        );
+      }
+
       return false;
     }
 
@@ -188,6 +274,33 @@ class FakeCollection {
 const DAY_IN_SECONDS = 24 * 60 * 60;
 const NOW_IN_SECONDS = Math.floor(Date.now() / 1000);
 const FUTURE_PERIOD_END = NOW_IN_SECONDS + 30 * DAY_IN_SECONDS;
+
+const createStripeSubscription = ({
+  id = "sub_test_1",
+  customer = "cus_test_1",
+  status = "active",
+  cancelAtPeriodEnd = false,
+  metadata = {},
+  priceId = "price_test_premium",
+  periodEnd = FUTURE_PERIOD_END,
+  ...overrides
+} = {}) => ({
+  id,
+  customer,
+  status,
+  cancel_at_period_end: cancelAtPeriodEnd,
+  metadata,
+  items: {
+    data: [
+      {
+        price: { id: priceId },
+        current_period_start: NOW_IN_SECONDS,
+        current_period_end: periodEnd,
+      },
+    ],
+  },
+  ...overrides,
+});
 
 const createVendor = (overrides = {}) => ({
   _id: new ObjectId(),
@@ -250,12 +363,15 @@ const resetStripeState = () => {
   stripeState.retrieveCalls = [];
   stripeState.createCustomerCalls = [];
   stripeState.createSessionCalls = [];
+  stripeState.subscriptionRetrieveCalls = [];
   stripeState.constructEventCalls = [];
 
   stripeState.customerRetrieve = async (id) => ({
     id,
     deleted: false,
   });
+  stripeState.subscriptionRetrieve = async (id) =>
+    createStripeSubscription({ id });
   stripeState.customerCreate = async () => ({
     id: "cus_created_test",
   });
@@ -1040,6 +1156,12 @@ test("invoice.paid records one transaction from the newer parent.subscription_de
   setup({ users: [vendor], transactions: [] });
   resetStripeState();
 
+  stripeState.subscriptionRetrieve = async (id) =>
+    createStripeSubscription({
+      id,
+      customer: "cus_test_parent",
+    });
+
   const event = {
     id: "evt_invoice_paid_parent",
     type: "invoice.paid",
@@ -1332,4 +1454,561 @@ test("webhook processing is rejected when the signing secret is missing", async 
   } finally {
     process.env.STRIPE_WEBHOOK_SECRET = savedSecret;
   }
+});
+
+// ---------------------------------------------------------------------------
+// Subscription reconciliation and event ordering.
+// ---------------------------------------------------------------------------
+
+test("invoice.paid after past_due restores Premium when Stripe confirms active", async () => {
+  const vendor = createPremiumVendor({
+    stripeCustomerId: "cus_test_1",
+    stripeSubscriptionId: "sub_test_1",
+  });
+
+  setup({ users: [vendor], transactions: [] });
+  resetStripeState();
+
+  const failed = await invokeWebhook({
+    event: {
+      id: "evt_invoice_failed_before_recovery",
+      type: "invoice.payment_failed",
+      created: NOW_IN_SECONDS,
+      data: {
+        object: {
+          id: "in_failed_before_recovery",
+          customer: "cus_test_1",
+          subscription: "sub_test_1",
+          currency: "usd",
+          status: "open",
+          lines: {
+            data: [
+              {
+                price: { id: "price_test_premium" },
+                period: {
+                  start: NOW_IN_SECONDS,
+                  end: FUTURE_PERIOD_END,
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  });
+
+  assert.equal(failed.statusCode, 200);
+  assert.equal(vendor.subscriptionStatus, "past_due");
+  assert.equal(
+    subscriptionService.getVendorEntitlements(vendor).isPremium,
+    false
+  );
+
+  stripeState.subscriptionRetrieve = async (id) =>
+    createStripeSubscription({
+      id,
+      customer: "cus_test_1",
+      status: "active",
+    });
+
+  const recoveredAt = NOW_IN_SECONDS + 60;
+  const event = {
+    ...paidInvoiceEvent(vendor, {
+      id: "in_recovered_after_failure",
+      status_transitions: { paid_at: recoveredAt },
+    }),
+    id: "evt_invoice_paid_recovered",
+    created: recoveredAt,
+  };
+
+  const res = await invokeWebhook({ event });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.handled, true);
+  assert.equal(stripeState.subscriptionRetrieveCalls.length, 1);
+  assert.equal(stripeState.subscriptionRetrieveCalls[0][0], "sub_test_1");
+  assert.equal(vendor.subscriptionPlan, "premium");
+  assert.equal(vendor.subscriptionStatus, "active");
+  assert.equal(
+    subscriptionService.getVendorEntitlements(vendor).isPremium,
+    true
+  );
+  assert.equal(vendor.lastPaymentAt.getTime(), recoveredAt * 1000);
+  assert.equal(state.transactions.docs.length, 1);
+  assert.equal(
+    state.transactions.docs[0].stripeInvoiceId,
+    "in_recovered_after_failure"
+  );
+});
+
+test("invoice.paid does not grant Premium when the current subscription is canceled", async () => {
+  const vendor = createPremiumVendor({
+    stripeCustomerId: "cus_test_1",
+    stripeSubscriptionId: "sub_test_1",
+  });
+
+  setup({ users: [vendor], transactions: [] });
+  resetStripeState();
+
+  stripeState.subscriptionRetrieve = async (id) =>
+    createStripeSubscription({
+      id,
+      customer: "cus_test_1",
+      status: "canceled",
+    });
+
+  const res = await invokeWebhook({
+    event: {
+      ...paidInvoiceEvent(vendor, { id: "in_canceled_subscription" }),
+      id: "evt_invoice_paid_canceled",
+      created: NOW_IN_SECONDS + 120,
+    },
+  });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.handled, true);
+  assert.equal(vendor.subscriptionPlan, "free");
+  assert.equal(vendor.subscriptionStatus, "canceled");
+  assert.equal(vendor.stripeSubscriptionId, null);
+  assert.equal(
+    subscriptionService.getVendorEntitlements(vendor).isPremium,
+    false
+  );
+  assert.equal(state.transactions.docs.length, 1);
+});
+
+test("invoice.paid does not grant Premium when the current subscription remains past_due", async () => {
+  const vendor = createPremiumVendor({
+    stripeCustomerId: "cus_test_1",
+    stripeSubscriptionId: "sub_test_1",
+  });
+
+  setup({ users: [vendor], transactions: [] });
+  resetStripeState();
+
+  stripeState.subscriptionRetrieve = async (id) =>
+    createStripeSubscription({
+      id,
+      customer: "cus_test_1",
+      status: "past_due",
+    });
+
+  const res = await invokeWebhook({
+    event: {
+      ...paidInvoiceEvent(vendor, {
+        id: "in_past_due_subscription",
+      }),
+      id: "evt_invoice_paid_past_due",
+      created: NOW_IN_SECONDS + 150,
+    },
+  });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.handled, true);
+  assert.equal(vendor.subscriptionPlan, "free");
+  assert.equal(vendor.subscriptionStatus, "past_due");
+  assert.equal(
+    subscriptionService.getVendorEntitlements(vendor).isPremium,
+    false
+  );
+  assert.equal(state.transactions.docs.length, 1);
+});
+
+test("invoice.paid does not grant Premium when the current subscription expiry has passed", async () => {
+  const vendor = createPremiumVendor({
+    stripeCustomerId: "cus_test_1",
+    stripeSubscriptionId: "sub_test_1",
+  });
+
+  setup({ users: [vendor], transactions: [] });
+  resetStripeState();
+
+  stripeState.subscriptionRetrieve = async (id) =>
+    createStripeSubscription({
+      id,
+      customer: "cus_test_1",
+      status: "active",
+      periodEnd: NOW_IN_SECONDS - DAY_IN_SECONDS,
+    });
+
+  const res = await invokeWebhook({
+    event: {
+      ...paidInvoiceEvent(vendor, {
+        id: "in_expired_current_subscription",
+      }),
+      id: "evt_invoice_paid_expired_subscription",
+      created: NOW_IN_SECONDS + 180,
+    },
+  });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.handled, true);
+  assert.equal(vendor.subscriptionPlan, "free");
+  assert.equal(vendor.subscriptionStatus, "active");
+  assert.equal(
+    vendor.subscriptionExpiresAt.getTime(),
+    (NOW_IN_SECONDS - DAY_IN_SECONDS) * 1000
+  );
+  assert.equal(
+    subscriptionService.getVendorEntitlements(vendor).isPremium,
+    false
+  );
+});
+
+test("invoice.paid ignores missing or invalid subscription details", async () => {
+  const vendor = createPremiumVendor({
+    stripeCustomerId: "cus_test_1",
+    stripeSubscriptionId: "sub_test_1",
+  });
+
+  setup({ users: [vendor], transactions: [] });
+  resetStripeState();
+
+  const invalidInvoices = [
+    { subscription: null },
+    { subscription: "" },
+    { subscription: "not-a-subscription-id" },
+    { subscription: { id: "" } },
+    {
+      subscription: null,
+      parent: {
+        type: "subscription_details",
+        subscription_details: { subscription: { id: null } },
+      },
+    },
+  ];
+
+  for (let index = 0; index < invalidInvoices.length; index += 1) {
+    const res = await invokeWebhook({
+      event: {
+        ...paidInvoiceEvent(vendor, {
+          id: `in_invalid_subscription_${index}`,
+          ...invalidInvoices[index],
+        }),
+        id: `evt_invoice_paid_invalid_${index}`,
+        created: NOW_IN_SECONDS + 200 + index,
+      },
+    });
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.handled, false);
+  }
+
+  assert.equal(stripeState.subscriptionRetrieveCalls.length, 0);
+  assert.equal(state.transactions.docs.length, 0);
+  assert.equal(vendor.subscriptionPlan, "premium");
+  assert.equal(vendor.subscriptionStatus, "active");
+});
+
+test("invoice.paid returns retryable 500 on Stripe retrieval failure without losing idempotency", async () => {
+  const vendor = createFreeVendor({
+    stripeCustomerId: "cus_test_1",
+    stripeSubscriptionId: "sub_test_1",
+  });
+
+  setup({ users: [vendor], transactions: [] });
+  resetStripeState();
+
+  stripeState.subscriptionRetrieve = async () => {
+    throw new Error("Stripe API temporarily unavailable");
+  };
+
+  const event = {
+    ...paidInvoiceEvent(vendor, { id: "in_retry_after_stripe_failure" }),
+    id: "evt_invoice_paid_retry",
+    created: NOW_IN_SECONDS + 240,
+  };
+
+  const failed = await invokeWebhook({ event });
+
+  assert.equal(failed.statusCode, 500);
+  assert.equal(failed.body.success, false);
+  assert.equal(failed.body.received, false);
+  assert.equal(vendor.subscriptionPlan, "free");
+  assert.equal(vendor.subscriptionStatus, "inactive");
+  assert.equal(vendor.subscriptionExpiresAt, null);
+  assert.equal(vendor.stripeSubscriptionEventCreatedAt, undefined);
+  assert.equal(state.transactions.docs.length, 0);
+
+  stripeState.subscriptionRetrieve = async (id) =>
+    createStripeSubscription({
+      id,
+      customer: "cus_test_1",
+      status: "active",
+    });
+
+  const retried = await invokeWebhook({ event });
+
+  assert.equal(retried.statusCode, 200);
+  assert.equal(retried.body.handled, true);
+  assert.equal(vendor.subscriptionPlan, "premium");
+  assert.equal(vendor.subscriptionStatus, "active");
+  assert.equal(
+    subscriptionService.getVendorEntitlements(vendor).isPremium,
+    true
+  );
+  assert.equal(state.transactions.docs.length, 1);
+
+  const duplicate = await invokeWebhook({ event });
+
+  assert.equal(duplicate.statusCode, 200);
+  assert.equal(state.transactions.docs.length, 1);
+  assert.equal(
+    state.transactions.docs[0].stripeInvoiceId,
+    "in_retry_after_stripe_failure"
+  );
+});
+
+test("older subscription update cannot overwrite newer state", async () => {
+  const vendor = createFreeVendor({
+    stripeCustomerId: "cus_test_1",
+  });
+
+  setup({ users: [vendor] });
+  resetStripeState();
+
+  const newerEvent = {
+    ...activeSubscriptionEvent(
+      "customer.subscription.updated",
+      vendor,
+      {
+        customer: "cus_test_1",
+        id: "sub_test_1",
+        status: "active",
+        cancel_at_period_end: false,
+        items: {
+          data: [
+            {
+              price: { id: "price_test_premium" },
+              current_period_start: NOW_IN_SECONDS,
+              current_period_end: FUTURE_PERIOD_END,
+            },
+          ],
+        },
+      }
+    ),
+    id: "evt_newer_subscription_update",
+    created: NOW_IN_SECONDS + 100,
+  };
+
+  const newer = await invokeWebhook({ event: newerEvent });
+
+  assert.equal(newer.statusCode, 200);
+  assert.equal(newer.body.handled, true);
+  assert.equal(vendor.subscriptionPlan, "premium");
+  assert.equal(vendor.subscriptionStatus, "active");
+  assert.equal(vendor.stripePriceId, "price_test_premium");
+  assert.equal(vendor.cancelAtPeriodEnd, false);
+
+  const olderEvent = {
+    ...activeSubscriptionEvent(
+      "customer.subscription.updated",
+      vendor,
+      {
+        customer: "cus_test_1",
+        id: "sub_test_1",
+        status: "past_due",
+        cancel_at_period_end: true,
+        items: {
+          data: [
+            {
+              price: { id: "price_old_should_not_win" },
+              current_period_start: NOW_IN_SECONDS,
+              current_period_end:
+                FUTURE_PERIOD_END + DAY_IN_SECONDS,
+            },
+          ],
+        },
+      }
+    ),
+    id: "evt_older_subscription_update",
+    created: NOW_IN_SECONDS + 50,
+  };
+
+  const older = await invokeWebhook({ event: olderEvent });
+
+  assert.equal(older.statusCode, 200);
+  assert.equal(older.body.handled, false);
+  assert.equal(vendor.subscriptionPlan, "premium");
+  assert.equal(vendor.subscriptionStatus, "active");
+  assert.equal(vendor.stripePriceId, "price_test_premium");
+  assert.equal(vendor.cancelAtPeriodEnd, false);
+  assert.equal(
+    vendor.subscriptionExpiresAt.getTime(),
+    FUTURE_PERIOD_END * 1000
+  );
+  assert.equal(
+    vendor.stripeSubscriptionEventCreatedAt.getTime(),
+    (NOW_IN_SECONDS + 100) * 1000
+  );
+  assert.equal(
+    subscriptionService.getVendorEntitlements(vendor).isPremium,
+    true
+  );
+});
+
+test("newer subscription update is applied after older state", async () => {
+  const vendor = createFreeVendor({
+    stripeCustomerId: "cus_test_1",
+  });
+
+  setup({ users: [vendor] });
+  resetStripeState();
+
+  const olderEvent = {
+    ...activeSubscriptionEvent(
+      "customer.subscription.updated",
+      vendor,
+      {
+        customer: "cus_test_1",
+        id: "sub_test_1",
+        status: "active",
+      }
+    ),
+    id: "evt_initial_subscription_update",
+    created: NOW_IN_SECONDS + 300,
+  };
+
+  await invokeWebhook({ event: olderEvent });
+
+  const newerEvent = {
+    ...activeSubscriptionEvent(
+      "customer.subscription.updated",
+      vendor,
+      {
+        customer: "cus_test_1",
+        id: "sub_test_1",
+        status: "past_due",
+        cancel_at_period_end: true,
+        items: {
+          data: [
+            {
+              price: { id: "price_newer_update" },
+              current_period_start: NOW_IN_SECONDS,
+              current_period_end:
+                FUTURE_PERIOD_END + DAY_IN_SECONDS,
+            },
+          ],
+        },
+      }
+    ),
+    id: "evt_newer_subscription_update_applied",
+    created: NOW_IN_SECONDS + 400,
+  };
+
+  const newer = await invokeWebhook({ event: newerEvent });
+
+  assert.equal(newer.statusCode, 200);
+  assert.equal(newer.body.handled, true);
+  assert.equal(vendor.subscriptionStatus, "past_due");
+  assert.equal(vendor.stripePriceId, "price_newer_update");
+  assert.equal(vendor.cancelAtPeriodEnd, true);
+  assert.equal(
+    vendor.subscriptionExpiresAt.getTime(),
+    (FUTURE_PERIOD_END + DAY_IN_SECONDS) * 1000
+  );
+  assert.equal(
+    vendor.stripeSubscriptionEventCreatedAt.getTime(),
+    (NOW_IN_SECONDS + 400) * 1000
+  );
+  assert.equal(
+    subscriptionService.getVendorEntitlements(vendor).isPremium,
+    false
+  );
+});
+
+test("older invoice.paid still records its transaction without overwriting newer state", async () => {
+  const vendor = createPremiumVendor({
+    stripeCustomerId: "cus_test_1",
+    stripeSubscriptionId: "sub_test_1",
+  });
+
+  setup({ users: [vendor], transactions: [] });
+  resetStripeState();
+
+  const deletion = await invokeWebhook({
+    event: {
+      ...activeSubscriptionEvent(
+        "customer.subscription.deleted",
+        vendor,
+        {
+          customer: "cus_test_1",
+          id: "sub_test_1",
+          status: "canceled",
+        }
+      ),
+      id: "evt_newer_subscription_deleted",
+      created: NOW_IN_SECONDS + 520,
+    },
+  });
+
+  assert.equal(deletion.statusCode, 200);
+  assert.equal(deletion.body.handled, true);
+  assert.equal(vendor.subscriptionPlan, "free");
+  assert.equal(vendor.subscriptionStatus, "canceled");
+  assert.equal(vendor.stripeSubscriptionId, null);
+
+  const oldPaid = await invokeWebhook({
+    event: {
+      ...paidInvoiceEvent(vendor, {
+        id: "in_older_than_deletion",
+      }),
+      id: "evt_older_invoice_paid",
+      created: NOW_IN_SECONDS + 500,
+    },
+  });
+
+  assert.equal(oldPaid.statusCode, 200);
+  assert.equal(oldPaid.body.handled, true);
+  assert.equal(stripeState.subscriptionRetrieveCalls.length, 0);
+  assert.equal(state.transactions.docs.length, 1);
+  assert.equal(
+    state.transactions.docs[0].stripeInvoiceId,
+    "in_older_than_deletion"
+  );
+  assert.equal(vendor.subscriptionPlan, "free");
+  assert.equal(vendor.subscriptionStatus, "canceled");
+  assert.equal(
+    subscriptionService.getVendorEntitlements(vendor).isPremium,
+    false
+  );
+  assert.equal(
+    vendor.stripeSubscriptionEventCreatedAt.getTime(),
+    (NOW_IN_SECONDS + 520) * 1000
+  );
+});
+
+test("subscription lifecycle still ignores unhandled events and duplicate updates are idempotent", async () => {
+  const vendor = createFreeVendor({
+    stripeCustomerId: "cus_test_1",
+  });
+
+  setup({ users: [vendor] });
+  resetStripeState();
+
+  const event = {
+    ...activeSubscriptionEvent(
+      "customer.subscription.created",
+      vendor,
+      {
+        customer: "cus_test_1",
+        id: "sub_test_1",
+      }
+    ),
+    id: "evt_duplicate_subscription_created",
+    created: NOW_IN_SECONDS + 600,
+  };
+
+  const first = await invokeWebhook({ event });
+  const second = await invokeWebhook({ event });
+
+  assert.equal(first.statusCode, 200);
+  assert.equal(second.statusCode, 200);
+  assert.equal(first.body.handled, true);
+  assert.equal(second.body.handled, true);
+  assert.equal(vendor.subscriptionStatus, "active");
+  assert.equal(
+    subscriptionService.getVendorEntitlements(vendor).isPremium,
+    true
+  );
 });

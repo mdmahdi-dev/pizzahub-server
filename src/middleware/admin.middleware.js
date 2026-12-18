@@ -1,8 +1,13 @@
 const { getCollections } = require("../config/collections");
+const { findUserById } = require("../utils/userLookup");
 
 const requireAdmin = async (req, res, next) => {
   try {
-    if (!req.user || typeof req.user.email !== "string") {
+    if (
+      !req.user ||
+      typeof req.user.id !== "string" ||
+      req.user.id.trim() === ""
+    ) {
       return res.status(401).json({
         success: false,
         message: "Authentication required.",
@@ -11,14 +16,13 @@ const requireAdmin = async (req, res, next) => {
 
     const { users } = getCollections();
 
-    // Re-check authorization against the database instead of trusting
-    // the role and block status embedded in the JWT.
-    const admin = await users.findOne({
-      email: req.user.email,
-    });
+    // Re-check authorization against the exact database user ID instead of
+    // trusting the role and block status embedded in the JWT.
+    const admin = await findUserById(users, req.user.id);
 
     if (
       !admin ||
+      String(admin._id) !== req.user.id ||
       admin.role !== "admin" ||
       admin.isBlocked === true
     ) {

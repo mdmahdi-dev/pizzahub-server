@@ -246,6 +246,24 @@ const isMissingStripeResource = (error) =>
     error.statusCode === "404");
 
 /**
+ * Retrieves the canonical current state of a Stripe subscription. Webhook
+ * invoice events use this instead of trusting an invoice's snapshot, which
+ * may predate the subscription's latest status or period.
+ */
+const retrieveStripeSubscription = async (subscriptionId) => {
+  const normalizedId =
+    typeof subscriptionId === "string" ? subscriptionId.trim() : "";
+
+  if (!normalizedId) {
+    throw new Error("A Stripe subscription id is required.");
+  }
+
+  const stripe = getStripeClient();
+
+  return stripe.subscriptions.retrieve(normalizedId);
+};
+
+/**
  * Returns a reusable Stripe customer for the vendor, creating one only when
  * the stored customer is absent or no longer exists in Stripe.
  */
@@ -324,6 +342,8 @@ module.exports = {
   assertCheckoutConfigured,
   getStripeWebhookSecret,
   constructStripeWebhookEvent,
+  retrieveStripeSubscription,
+  isMissingStripeResource,
   ensureStripeCustomer,
   createVendorSubscriptionCheckoutSession,
 };

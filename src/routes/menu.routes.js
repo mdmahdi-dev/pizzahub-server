@@ -5,21 +5,66 @@ const { getCollections } = require("../config/collections");
 
 const router = express.Router();
 
+const MAX_TEXT_FILTER_LENGTH = 100;
+
+const escapeRegex = (value) =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const parseTextFilter = (value, fieldName) => {
+  if (value === undefined) {
+    return { value: "" };
+  }
+
+  if (typeof value !== "string") {
+    return {
+      error: `${fieldName} must be a single string value.`,
+    };
+  }
+
+  const trimmed = value.trim();
+
+  if (trimmed.length > MAX_TEXT_FILTER_LENGTH) {
+    return {
+      error: `${fieldName} cannot exceed ${MAX_TEXT_FILTER_LENGTH} characters.`,
+    };
+  }
+
+  return { value: trimmed };
+};
+
 // GET /api/menu
 router.get("/", async (req, res) => {
   try {
-    const { menuItems } = getCollections();
-
     const { search, category, location, sort } = req.query;
+
+    const searchResult = parseTextFilter(search, "Search");
+
+    if (searchResult.error) {
+      return res.status(400).json({
+        success: false,
+        message: searchResult.error,
+      });
+    }
+
+    const locationResult = parseTextFilter(location, "Location");
+
+    if (locationResult.error) {
+      return res.status(400).json({
+        success: false,
+        message: locationResult.error,
+      });
+    }
+
+    const { menuItems } = getCollections();
 
     const filter = {
       status: "approved",
       isActive: true,
     };
 
-    if (search) {
+    if (searchResult.value) {
       filter.name = {
-        $regex: String(search),
+        $regex: escapeRegex(searchResult.value),
         $options: "i",
       };
     }
@@ -28,9 +73,9 @@ router.get("/", async (req, res) => {
       filter.category = String(category);
     }
 
-    if (location) {
+    if (locationResult.value) {
       filter.location = {
-        $regex: String(location),
+        $regex: escapeRegex(locationResult.value),
         $options: "i",
       };
     }

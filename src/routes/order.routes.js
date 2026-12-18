@@ -14,11 +14,21 @@ const {
   getMyOrderById,
   cancelMyOrder,
 } = require("../controllers/order.controller");
+const {
+  limitByMethod,
+  rateLimiters,
+} = require("../middleware/rateLimit.middleware");
 
 const router = express.Router();
 
 // Every order route requires a verified JWT with the customer role.
 router.use(authenticate, authorize("customer"));
+router.use(
+  limitByMethod(
+    { POST: rateLimiters.orderCreate },
+    rateLimiters.businessApi
+  )
+);
 
 // POST /api/orders - Place a customer order
 router.post("/", createOrder);

@@ -28,12 +28,27 @@ const {
 const {
   getTransactions,
 } = require("../controllers/adminTransaction.controller");
+const {
+  limitByMethod,
+  rateLimiters,
+} = require("../middleware/rateLimit.middleware");
 
 const router = express.Router();
 
 // Every admin route requires a verified JWT with the admin role and
 // a current database account that is still an unblocked admin.
 router.use(authenticate, authorize("admin"), requireAdmin);
+router.use(
+  limitByMethod(
+    {
+      POST: rateLimiters.adminWrite,
+      PUT: rateLimiters.adminWrite,
+      PATCH: rateLimiters.adminWrite,
+      DELETE: rateLimiters.adminWrite,
+    },
+    rateLimiters.businessApi
+  )
+);
 
 // GET /api/admin/menu - List menu items (pending by default)
 router.get("/menu", getMenuItems);

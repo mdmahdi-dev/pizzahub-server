@@ -20,7 +20,13 @@ const {
   FREE_PLAN,
   PREMIUM_PLAN,
   normalizeSubscriptionStatus,
+  getVendorEntitlements,
 } = require("./subscription.service");
+
+const {
+  retrieveStripeSubscription,
+  isMissingStripeResource,
+} = require("./stripe.service");
 
 const VENDOR_ROLE = "vendor";
 
@@ -49,11 +55,54 @@ const getExpandableId = (value) => {
     return value.trim();
   }
 
-  if (value && typeof value === "object" && typeof value.id === "string") {
-    return value.id;
+  if (
+    value &&
+    typeof value === "object" &&
+    typeof value.id === "string" &&
+    value.id.trim()
+  ) {
+    return value.id.trim();
   }
 
   return null;
+};
+
+const parseDateValue = (value) => {
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value;
+  }
+
+  if (typeof value === "string" && value.trim()) {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+
+  return null;
+};
+
+const getEventCreatedAt = (event) => fromEpochSeconds(event?.created);
+
+const isEventOlderThanStoredSubscriptionState = (
+  vendor,
+  eventCreatedAt
+) => {
+  if (!vendor || !eventCreatedAt) {
+    return false;
+  }
+
+  const stored = parseDateValue(
+    vendor.stripeSubscriptionEventCreatedAt
+  );
+
+  return Boolean(
+    stored &&
+      eventCreatedAt.getTime() < stored.getTime()
+  );
 };
 
 const getSubscriptionPriceId = (subscription) => {
@@ -84,15 +133,28 @@ const getSubscriptionPeriodEnd = (subscription) => {
   );
 };
 
+const normalizeSubscriptionId = (value) => {
+  const subscriptionId = getExpandableId(value);
+
+  if (
+    subscriptionId &&
+    /^sub_[A-Za-z0-9_-]+$/.test(subscriptionId)
+  ) {
+    return subscriptionId;
+  }
+
+  return null;
+};
+
 const getInvoiceSubscriptionId = (invoice) => {
-  const direct = getExpandableId(invoice?.subscription);
+  const direct = normalizeSubscriptionId(invoice?.subscription);
 
   if (direct) {
     return direct;
   }
 
   // Newer Stripe API versions expose the subscription under invoice.parent.
-  return getExpandableId(
+  return normalizeSubscriptionId(
     invoice?.parent?.subscription_details?.subscription
   );
 };
@@ -188,7 +250,11 @@ const findVendorByStripeReference = async ({
   return null;
 };
 
-const applyVendorSubscriptionUpdate = async (vendor, fields) => {
+const applyVendorSubscriptionUpdate = async (
+  vendor,
+  fields,
+  { eventCreatedAt = null, enforceOrdering = true } = {}
+) => {
   const { users } = getCollections();
 
   const changes = {};
@@ -201,8 +267,22 @@ const applyVendorSubscriptionUpdate = async (vendor, fields) => {
 
   changes.updatedAt = new Date();
 
+  const filter = { _id: vendor._id, role: VENDOR_ROLE };
+
+  if (eventCreatedAt && enforceOrdering) {
+    changes.stripeSubscriptionEventCreatedAt = eventCreatedAt;
+
+    // Older Stripe events may arrive after newer ones. Only apply a state
+    // write when its event.created is at least the persisted watermark.
+    filter.$or = [
+      { stripeSubscriptionEventCreatedAt: { $exists: false } },
+      { stripeSubscriptionEventCreatedAt: null },
+      { stripeSubscriptionEventCreatedAt: { $lte: eventCreatedAt } },
+    ];
+  }
+
   const updated = await users.findOneAndUpdate(
-    { _id: vendor._id, role: VENDOR_ROLE },
+    filter,
     { $set: changes },
     { returnDocument: "after" }
   );
@@ -210,29 +290,75 @@ const applyVendorSubscriptionUpdate = async (vendor, fields) => {
   return updated || null;
 };
 
-let transactionInvoiceIndexReady = false;
+/**
+ * Builds vendor subscription fields from canonical Stripe subscription state.
+ * `subscriptionPlan` is only set to Premium when the centralized entitlement
+ * rules confirm an eligible status and a future expiry date.
+ */
+const buildReconciledSubscriptionFields = ({
+  subscription,
+  invoice = null,
+  event = null,
+  subscriptionId: fallbackSubscriptionId = null,
+  customerId: fallbackCustomerId = null,
+}) => {
+  const subscriptionId =
+    getExpandableId(subscription?.id) ||
+    getExpandableId(fallbackSubscriptionId);
+  const customerId =
+    getExpandableId(subscription?.customer) ||
+    getExpandableId(fallbackCustomerId);
+  const status = normalizeSubscriptionStatus(subscription?.status);
+  const isTerminated =
+    status === "canceled" || status === "incomplete_expired";
+  const normalizedStatus = isTerminated
+    ? "canceled"
+    : status || "inactive";
+  const periodEnd = getSubscriptionPeriodEnd(subscription);
+  const expiresAt =
+    periodEnd ||
+    (isTerminated ? getEventCreatedAt(event) || new Date() : null);
 
-const ensureUniqueInvoiceIndex = async (transactions) => {
-  if (
-    transactionInvoiceIndexReady ||
-    typeof transactions.createIndex !== "function"
-  ) {
-    return;
+  const isEligible =
+    !isTerminated &&
+    getVendorEntitlements({
+      subscriptionPlan: PREMIUM_PLAN,
+      subscriptionStatus: normalizedStatus,
+      subscriptionExpiresAt: expiresAt,
+    }).isPremium;
+
+  const fields = {
+    subscriptionPlan: isEligible ? PREMIUM_PLAN : FREE_PLAN,
+    subscriptionStatus: normalizedStatus,
+    cancelAtPeriodEnd: isTerminated
+      ? false
+      : subscription?.cancel_at_period_end === true,
+  };
+
+  if (expiresAt) {
+    fields.subscriptionExpiresAt = expiresAt;
   }
 
-  try {
-    await transactions.createIndex(
-      { stripeInvoiceId: 1 },
-      { unique: true, sparse: true }
-    );
-  } catch (error) {
-    console.error(
-      "Could not ensure unique transactions stripeInvoiceId index:",
-      error.message
-    );
-  } finally {
-    transactionInvoiceIndexReady = true;
+  if (customerId) {
+    fields.stripeCustomerId = customerId;
   }
+
+  if (isTerminated) {
+    // Clear the link so a fresh subscription can be created later.
+    fields.stripeSubscriptionId = null;
+  } else if (subscriptionId) {
+    fields.stripeSubscriptionId = subscriptionId;
+  }
+
+  const priceId =
+    getSubscriptionPriceId(subscription) ||
+    getInvoicePriceId(invoice);
+
+  if (priceId) {
+    fields.stripePriceId = priceId;
+  }
+
+  return fields;
 };
 
 const isDuplicateKeyError = (error) =>
@@ -270,8 +396,6 @@ const recordSubscriptionPayment = async ({
   if (!Number.isFinite(amountPaid) || amountPaid <= 0) {
     return { recorded: false, reason: "no-payment-amount" };
   }
-
-  await ensureUniqueInvoiceIndex(transactions);
 
   if (typeof transactions.findOne === "function") {
     const existing = await transactions.findOne({ stripeInvoiceId });
@@ -374,7 +498,17 @@ const handleCheckoutSessionCompleted = async (event) => {
     fields.stripeSubscriptionId = subscriptionId;
   }
 
-  await applyVendorSubscriptionUpdate(vendor, fields);
+  const updated = await applyVendorSubscriptionUpdate(vendor, fields, {
+    eventCreatedAt: getEventCreatedAt(event),
+  });
+
+  if (!updated) {
+    return {
+      handled: false,
+      reason: "stale-subscription-event",
+      vendorId: String(vendor._id),
+    };
+  }
 
   return { handled: true, vendorId: String(vendor._id) };
 };
@@ -442,7 +576,17 @@ const handleSubscriptionChanged = async (
     fields.stripePriceId = priceId;
   }
 
-  await applyVendorSubscriptionUpdate(vendor, fields);
+  const updated = await applyVendorSubscriptionUpdate(vendor, fields, {
+    eventCreatedAt: getEventCreatedAt(event),
+  });
+
+  if (!updated) {
+    return {
+      handled: false,
+      reason: "stale-subscription-event",
+      vendorId: String(vendor._id),
+    };
+  }
 
   return { handled: true, vendorId: String(vendor._id) };
 };
@@ -474,32 +618,61 @@ const handleInvoicePaid = async (event) => {
   const paidAt = getInvoicePaidAt(invoice);
   const amountPaid = Number(invoice?.amount_paid);
   const hasPayment = Number.isFinite(amountPaid) && amountPaid > 0;
+  const eventCreatedAt = getEventCreatedAt(event);
+  const isStaleStateEvent = isEventOlderThanStoredSubscriptionState(
+    vendor,
+    eventCreatedAt
+  );
 
-  const fields = {
-    subscriptionPlan: PREMIUM_PLAN,
-    stripeSubscriptionId: subscriptionId,
-  };
+  // Reconcile from Stripe's current subscription state rather than trusting
+  // the invoice snapshot. Older invoice events may still record their payment
+  // below, but they must not overwrite newer subscription state.
+  if (!isStaleStateEvent) {
+    let subscription;
 
-  if (customerId) {
-    fields.stripeCustomerId = customerId;
+    try {
+      subscription = await retrieveStripeSubscription(subscriptionId);
+    } catch (error) {
+      if (isMissingStripeResource(error)) {
+        subscription = {
+          id: subscriptionId,
+          customer: customerId || undefined,
+          status: "canceled",
+          cancel_at_period_end: false,
+          items: { data: [] },
+        };
+      } else {
+        throw error;
+      }
+    }
+
+    if (
+      !subscription ||
+      typeof subscription !== "object" ||
+      Array.isArray(subscription)
+    ) {
+      throw new Error(
+        "Stripe returned an invalid subscription response."
+      );
+    }
+
+    const fields = buildReconciledSubscriptionFields({
+      subscription,
+      invoice,
+      event,
+      subscriptionId,
+      customerId,
+    });
+
+    // A $0 invoice (trial or credit) is settled without a payment.
+    if (paidAt && hasPayment) {
+      fields.lastPaymentAt = paidAt;
+    }
+
+    await applyVendorSubscriptionUpdate(vendor, fields, {
+      eventCreatedAt,
+    });
   }
-
-  const periodEnd = getInvoicePeriodEnd(invoice);
-
-  if (periodEnd) {
-    fields.subscriptionExpiresAt = periodEnd;
-  }
-
-  if (priceId) {
-    fields.stripePriceId = priceId;
-  }
-
-  // A $0 invoice (trial or credit) is settled without a payment.
-  if (paidAt && hasPayment) {
-    fields.lastPaymentAt = paidAt;
-  }
-
-  await applyVendorSubscriptionUpdate(vendor, fields);
 
   const transaction = hasPayment
     ? await recordSubscriptionPayment({
@@ -564,7 +737,17 @@ const handleInvoicePaymentFailed = async (event) => {
     fields.stripePriceId = priceId;
   }
 
-  await applyVendorSubscriptionUpdate(vendor, fields);
+  const updated = await applyVendorSubscriptionUpdate(vendor, fields, {
+    eventCreatedAt: getEventCreatedAt(event),
+  });
+
+  if (!updated) {
+    return {
+      handled: false,
+      reason: "stale-subscription-event",
+      vendorId: String(vendor._id),
+    };
+  }
 
   return { handled: true, vendorId: String(vendor._id) };
 };
@@ -609,5 +792,7 @@ module.exports = {
   getSubscriptionPeriodEnd,
   getInvoiceSubscriptionId,
   getInvoicePeriodEnd,
+  getEventCreatedAt,
+  buildReconciledSubscriptionFields,
   findVendorByStripeReference,
 };
