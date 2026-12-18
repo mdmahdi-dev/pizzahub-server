@@ -130,6 +130,7 @@ pizzahub-server/
 │       └── userLookup.js         # Database user-ID lookup helper
 ├── tests/
 │   ├── admin-analytics.test.js
+│   ├── admin-api.test.js
 │   ├── admin-transactions.test.js
 │   ├── admin-user-blocking.test.js
 │   ├── auth-identity.test.js
@@ -1281,6 +1282,7 @@ The suite uses in-memory collection fakes and `require.cache` stubs. Tests do no
 Current test files:
 
 - `tests/admin-analytics.test.js` — admin analytics access control, empty data, status grouping, currency-separated monthly revenue, invalid date/amount handling, and generic database errors.
+- `tests/admin-api.test.js` — remaining admin API coverage: menu status listing/filtering/sorting, admin user listing, name/email search with escaped regex input, role filters, pagination boundaries, safe user details and field exclusion, transaction filter/pagination/serialization edge cases, and safe database-error responses.
 - `tests/admin-transactions.test.js` — admin transaction access, pagination, filtering, and safe projection.
 - `tests/admin-user-blocking.test.js` — blocking/unblocking rules, last-admin protection, block metadata, authentication block checks, and admin re-verification.
 - `tests/auth-identity.test.js` — JWT identity verification, database-backed account checks, and token/account mismatch handling.
