@@ -133,13 +133,16 @@ pizzahub-server/
 │   ├── admin-transactions.test.js
 │   ├── admin-user-blocking.test.js
 │   ├── auth-identity.test.js
+│   ├── customer-orders.test.js
 │   ├── database-ping.test.js
 │   ├── health.test.js
 │   ├── indexes.test.js
 │   ├── public-menu.test.js
 │   ├── rate-limit.test.js
 │   ├── subscription.service.test.js
+│   ├── vendor-menu-api.test.js
 │   ├── vendor-menu-entitlements.test.js
+│   ├── vendor-orders.test.js
 │   └── vendor-subscription.test.js
 ├── .gitignore
 ├── .env.example
@@ -1288,7 +1291,9 @@ Current test files:
 - `tests/public-menu.test.js` — public menu filtering, sorting, validation, and regex escaping.
 - `tests/rate-limit.test.js` — rate-limit headers and `429` responses, independent policies, authenticated user keying, proxy trust configuration, and webhook/health exclusions.
 - `tests/subscription.service.test.js` — Free/Premium entitlement rules, normalisation, expiry handling, and subscription field contract.
+- `tests/vendor-menu-api.test.js` — route-level vendor menu coverage: creation, auth/role checks, field/price/length validation, pending/active defaults, ownership, review resets, activation, Free/Premium limits, expired/invalid subscriptions, upload type/size/error handling, missing-image and ImgBB failures, deletion, and safe database errors.
 - `tests/vendor-menu-entitlements.test.js` — menu creation and reactivation limits for Free, Premium, expired, and invalid subscription states.
+- `tests/vendor-orders.test.js` — route-level vendor order coverage: listing and status filters, owned-order details, cross-vendor access denial, accept/reject transitions, rejection reason validation, invalid transitions, concurrent accept/reject attempts, blocked vendors, and safe database errors.
 - `tests/vendor-subscription.test.js` — vendor subscription endpoints, Stripe Checkout validation, webhook signature rejection, event handling, Stripe subscription reconciliation from `invoice.paid`, event-ordering guards, transaction idempotency, and retryable Stripe/database failures.
 
 Optional JavaScript syntax check for all source and test files:
