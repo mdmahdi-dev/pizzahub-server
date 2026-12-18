@@ -1281,6 +1281,7 @@ Current test files:
 - `tests/admin-transactions.test.js` — admin transaction access, pagination, filtering, and safe projection.
 - `tests/admin-user-blocking.test.js` — blocking/unblocking rules, last-admin protection, block metadata, authentication block checks, and admin re-verification.
 - `tests/auth-identity.test.js` — JWT identity verification, database-backed account checks, and token/account mismatch handling.
+- `tests/customer-orders.test.js` — customer order creation, access control, menu/item and body validation, server-calculated totals, order history/details ownership, cancellation rules including concurrent attempts, and safe database-error responses.
 - `tests/database-ping.test.js` — database health ping success, failure, disconnected state, and timeout handling.
 - `tests/health.test.js` — `/api/health` `200`/`503` database-aware responses and absence of leaked connection details or internal errors.
 - `tests/indexes.test.js` — expected index definitions, repeated idempotent initialization, unique sparse invoice duplicate preflight, and surfaced initialization failures.
